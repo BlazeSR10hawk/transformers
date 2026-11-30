@@ -95,8 +95,17 @@ def _pad(items, key, padding_value, padding_side):
             # We have a list of 1-dim torch tensors, which can be stacked without padding
             return torch.cat([item[key] for item in items], dim=0)
         if key in ["pixel_values", "image"]:
-            # This is probable image so padding shouldn't be necessary
-            # B, C, H, W
+            # For multimodal models, images can have a variable number of crops/patches.
+            # Keep the fast path for matching shapes and ordinary 4D image tensors.
+            if dim == 5 and any(item[key].shape[1] != shape[1] for item in items):
+                if any(item[key].shape[0] != 1 or item[key].shape[2:] != shape[2:] for item in items):
+                    raise ValueError("Cannot batch image tensors with incompatible non-patch dimensions")
+                max_patches = max(item[key].shape[1] for item in items)
+                padded = items[0][key].new_zeros((batch_size, max_patches, *shape[2:]))
+                for i, item in enumerate(items):
+                    n_patches = item[key].shape[1]
+                    padded[i, :n_patches] = item[key][0]
+                return padded
             return torch.cat([item[key] for item in items], dim=0)
         elif dim == 4 and key == "input_features":
             # this is probably a mel spectrogram batched
@@ -184,6 +193,14 @@ def pad_collate_fn(tokenizer, feature_extractor):
                 # This is likely another random key maybe even user provided
                 _padding_value = 0
             side = padding_side if key in feature_keys else text_padding_side
+            # The 5D image crop dimension is right-padded; align its pixel mask with it.
+            if (
+                key == "pixel_attention_mask"
+                and "pixel_values" in keys
+                and isinstance(items[0]["pixel_values"], torch.Tensor)
+                and items[0]["pixel_values"].ndim == 5
+            ):
+                side = "right"
             padded[key] = _pad(items, key, _padding_value, side)
         return padded
 

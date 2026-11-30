@@ -49,6 +49,131 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING
 
     @require_torch
+    def test_collate_variable_crop_mask_alignment_without_feature_padding_side(self):
+        import torch
+        from transformers.pipelines.base import pad_collate_fn
+
+        tokenizer = SimpleNamespace(
+            pad_token_id=0,
+            padding_side="left",
+            model_input_names=["input_ids", "attention_mask"],
+        )
+
+        image_processor = SimpleNamespace(
+            padding_value=None,
+            padding_side=None,
+            model_input_names=[
+                "pixel_values",
+                "pixel_attention_mask",
+            ],
+        )
+
+        collate = pad_collate_fn(
+            tokenizer, image_processor
+        )
+
+        def item(n, value):
+            return {
+                "input_ids": torch.tensor([[1, 2]]),
+                "attention_mask": torch.ones(
+                    (1, 2), dtype=torch.long
+                ),
+                "pixel_values": torch.full(
+                    (1, n, 3, 4, 4), value
+                ),
+                "pixel_attention_mask": torch.ones(
+                    (1, n, 4, 4), dtype=torch.long
+                ),
+            }
+
+        for sizes in (
+            (2, 4),
+            (4, 2),
+            (1, 3, 2),
+            (3, 3),
+        ):
+            items = [
+                item(n, i + 1)
+                for i, n in enumerate(sizes)
+            ]
+
+            batch = collate(items)
+
+            self.assertEqual(
+                batch["pixel_values"].shape[1],
+                max(sizes),
+            )
+
+            self.assertEqual(
+                batch["pixel_attention_mask"].shape[1],
+                max(sizes),
+            )
+
+            for i, n in enumerate(sizes):
+                torch.testing.assert_close(
+                    batch["pixel_values"][i, :n],
+                    items[i]["pixel_values"][0],
+                )
+
+                torch.testing.assert_close(
+                    batch["pixel_attention_mask"][i, :n],
+                    items[i]["pixel_attention_mask"][0],
+                )
+
+                self.assertEqual(
+                    int(torch.count_nonzero(
+                        batch["pixel_values"][i, n:]
+                    )),
+                    0,
+                )
+
+                self.assertEqual(
+                    int(torch.count_nonzero(
+                        batch["pixel_attention_mask"][i, n:]
+                    )),
+                    0,
+                )
+
+    @require_torch
+    def test_collate_variable_image_patch_counts(self):
+        # Image processors already pad the crop dimension; pipeline collation must do the same.
+        import torch
+        from transformers.pipelines.base import pad_collate_fn
+
+        tokenizer = SimpleNamespace(
+            pad_token_id=0, padding_side="left", model_input_names=["input_ids", "attention_mask"]
+        )
+        image_processor = SimpleNamespace(
+            padding_value=None, padding_side="right", model_input_names=["pixel_values", "pixel_attention_mask"]
+        )
+        collate = pad_collate_fn(tokenizer, image_processor)
+
+        def sample(n, offset):
+            pixels = torch.arange(n * 3 * 4 * 4, dtype=torch.float32).reshape(1, n, 3, 4, 4) + offset
+            return {
+                "input_ids": torch.tensor([[1, 2]]),
+                "attention_mask": torch.ones(1, 2, dtype=torch.long),
+                "pixel_values": pixels,
+                "pixel_attention_mask": torch.ones(1, n, 4, 4, dtype=torch.long),
+            }
+
+        for counts in ((2, 4), (4, 2), (1, 3, 2), (3, 3)):
+            items = [sample(n, i * 100) for i, n in enumerate(counts)]
+            batch = collate(items)
+            self.assertEqual(batch["pixel_values"].shape, (len(counts), max(counts), 3, 4, 4))
+            self.assertEqual(batch["pixel_attention_mask"].shape, (len(counts), max(counts), 4, 4))
+            for i, n in enumerate(counts):
+                torch.testing.assert_close(batch["pixel_values"][i, :n], items[i]["pixel_values"][0])
+                self.assertEqual(torch.count_nonzero(batch["pixel_values"][i, n:]).item(), 0)
+                self.assertEqual(torch.count_nonzero(batch["pixel_attention_mask"][i, n:]).item(), 0)
+
+        # Existing 4D (B,C,H,W) image behavior is unchanged.
+        images = [{"pixel_values": torch.full((1, 3, 4, 4), i, dtype=torch.float32)} for i in (1, 2)]
+        torch.testing.assert_close(
+            collate(images)["pixel_values"], torch.cat([item["pixel_values"] for item in images], dim=0)
+        )
+
+    @require_torch
     def test_string_assistant_prefill_full_text(self):
         import copy
 
